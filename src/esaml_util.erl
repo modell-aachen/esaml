@@ -14,7 +14,8 @@
 -include("esaml.hrl").
 
 -define(MAX_NEW_ATOMS_PER_DOCUMENT, 1000).
--define(ATOM_TABLE_SHARE_PERCENT, 80).
+-define(MAX_ADMITTED_ATOMS, 100000).
+-define(ADMITTED_ATOMS_KEY, {?MODULE, admitted_atoms}).
 
 -export([datetime_to_saml/1, saml_to_datetime/1]).
 -export([start_ets/0, check_dupe_ets/2]).
@@ -232,37 +233,48 @@ do_import_certificate_chain(EncodedCerts, Identifier) ->
 
 %% @doc Parses XML from a third party, and returns the root element.
 %%
-%% The parse does not fetch an external DTD, and it refuses an entity declaration.
-%% It exits with `{fatal, Reason}' when it refuses or cannot read the document.
-%% A DTD in the document that declares no entity stays permitted.
-%%
-%% xmerl_scan turns every name it reads into an atom, and atoms are never reclaimed. So before
-%% the scan, a SAX pass, which creates no atoms, counts the names that would be new atoms. The
-%% parse exits with `{fatal, {too_many_new_atoms, N}}' when one document brings more than
-%% ?MAX_NEW_ATOMS_PER_DOCUMENT of them, and with `{fatal, atom_table_nearly_full}' when they
-%% would fill the atom table past ?ATOM_TABLE_SHARE_PERCENT of its limit. A document whose names
-%% all exist as atoms is never refused for that reason.
+%% xmerl_scan turns every name it reads into an atom, and atoms are never reclaimed, so the
+%% names that would be new atoms are counted first, by a SAX pass that creates none. A DTD is
+%% refused outright: xmerl_scan interns names from declarations that SAX passes as unparsed text.
 -spec parse_xml(string()) -> #xmlElement{}.
 parse_xml(Str) ->
-    NewAtoms = count_new_atoms(interned_names(Str)),
-    case atom_budget(NewAtoms, erlang:system_info(atom_count), erlang:system_info(atom_limit)) of
+    NewNames = new_names(Str),
+    Counter = admitted_atoms_counter(),
+    case admit_atoms(Counter, length(NewNames), ?MAX_ADMITTED_ATOMS) of
         ok -> ok;
         {error, Reason} -> exit({fatal, Reason})
     end,
-    {Xml, _} = xmerl_scan:string(Str, scan_options()),
-    Xml.
+    try
+        {Xml, _} = xmerl_scan:string(Str, scan_options()),
+        Xml
+    after
+        release_absent_atoms(Counter, NewNames)
+    end.
 
--spec atom_budget(non_neg_integer(), non_neg_integer(), pos_integer()) -> ok | {error, term()}.
-atom_budget(NewAtoms, _AtomCount, _AtomLimit) when NewAtoms > ?MAX_NEW_ATOMS_PER_DOCUMENT ->
-    {error, {too_many_new_atoms, NewAtoms}};
-atom_budget(NewAtoms, AtomCount, AtomLimit)
-        when NewAtoms > 0, (AtomCount + NewAtoms) * 100 > AtomLimit * ?ATOM_TABLE_SHARE_PERCENT ->
-    {error, atom_table_nearly_full};
-atom_budget(_NewAtoms, _AtomCount, _AtomLimit) ->
-    ok.
+-spec admit_atoms(atomics:atomics_ref(), non_neg_integer(), pos_integer()) -> ok | {error, term()}.
+admit_atoms(_Counter, 0, _Max) ->
+    ok;
+admit_atoms(Counter, NewAtoms, Max) ->
+    case atomics:add_get(Counter, 1, NewAtoms) of
+        Admitted when Admitted > Max ->
+            atomics:sub(Counter, 1, NewAtoms),
+            {error, atom_budget_exhausted};
+        _ ->
+            ok
+    end.
 
-count_new_atoms(Names) ->
-    length([Name || Name <- Names, not is_existing_atom(Name)]).
+admitted_atoms_counter() ->
+    case persistent_term:get(?ADMITTED_ATOMS_KEY, undefined) of
+        undefined ->
+            Counter = atomics:new(1, [{signed, true}]),
+            persistent_term:put(?ADMITTED_ATOMS_KEY, Counter),
+            Counter;
+        Counter ->
+            Counter
+    end.
+
+release_absent_atoms(Counter, Names) ->
+    atomics:sub(Counter, 1, length([Name || Name <- Names, not is_existing_atom(Name)])).
 
 is_existing_atom(Name) ->
     try list_to_existing_atom(Name) of
@@ -271,45 +283,59 @@ is_existing_atom(Name) ->
         error:badarg -> false
     end.
 
-%% Every string xmerl_scan may turn into an atom, deduplicated. The pass stops at an entity
-%% declaration, before any entity is expanded: the scan refuses the entity right after.
-interned_names(Str) ->
-    Options = [{event_fun, fun interned_names_event/3},
+-spec new_names(string()) -> [string()].
+new_names(Str) ->
+    Options = [{event_fun, fun new_names_event/3},
                {event_state, #{}},
-               skip_external_dtd],
-    Names = case xmerl_sax_parser:stream(to_binary(Str), Options) of
-        {ok, Acc, _Rest} -> Acc;
-        {entity_declared, _Location, Acc, _EndTags, _State} -> Acc;
+               skip_external_dtd,
+               {fail_undeclared_ref, true}],
+    Bin = to_binary(Str),
+    refuse_declared_encoding(Bin),
+    case xmerl_sax_parser:stream(Bin, Options) of
+        {ok, NewNames, _Rest} -> maps:keys(NewNames);
+        {refused, _Location, Reason, _EndTags, _State} -> exit({fatal, Reason});
         {_ErrorTag, _Location, Reason, _EndTags, _State} -> exit({fatal, {unparsable, Reason}})
-    end,
-    maps:keys(Names).
-
-interned_names_event(Event, _Location, Acc) ->
-    case Event of
-        {startPrefixMapping, Prefix, Uri} ->
-            add_names([Uri, qualified_name("xmlns", Prefix), Prefix], Acc);
-        {startElement, Uri, Local, {Prefix, _}, Attributes} ->
-            AttributeNames = lists:append([[AttrUri, AttrLocal, qualified_name(AttrPrefix, AttrLocal)]
-                                           || {AttrUri, AttrPrefix, AttrLocal, _Value} <- Attributes]),
-            add_names([Uri, Local, qualified_name(Prefix, Local) | AttributeNames], Acc);
-        {processingInstruction, Target, _Data} ->
-            add_names([Target], Acc);
-        {startDTD, Name, _PublicId, _SystemId} ->
-            add_names([Name], Acc);
-        {elementDecl, Name, _Model} ->
-            add_names([Name], Acc);
-        {attributeDecl, ElementName, AttributeName, _Type, _Mode, _Value} ->
-            add_names([ElementName, AttributeName], Acc);
-        {EntityDecl, _, _} when EntityDecl =:= internalEntityDecl; EntityDecl =:= externalEntityDecl ->
-            throw({entity_declared, Acc});
-        {unparsedEntityDecl, _, _, _} ->
-            throw({entity_declared, Acc});
-        _ ->
-            Acc
     end.
 
-add_names(Names, Acc) ->
-    lists:foldl(fun(Name, A) -> A#{Name => true} end, Acc, Names).
+%% For a declared encoding other than UTF-8, xmerl_scan and SAX can decode the same bytes into
+%% different names, and the names SAX counts are then not the atoms xmerl_scan creates.
+refuse_declared_encoding(Bin) ->
+    Declaration = "^\\s*<\\?xml[^>]*?encoding\\s*=\\s*[\"']([^\"']*)",
+    case re:run(Bin, Declaration, [{capture, all_but_first, list}]) of
+        nomatch -> ok;
+        {match, [Encoding]} ->
+            case string:lowercase(Encoding) of
+                "utf-8" -> ok;
+                _ -> exit({fatal, {encoding_not_allowed, Encoding}})
+            end
+    end.
+
+new_names_event({startDTD, _Name, _PublicId, _SystemId}, _Location, _NewNames) ->
+    throw({refused, dtd_not_allowed});
+new_names_event({startPrefixMapping, Prefix, Uri}, _Location, NewNames) ->
+    case lists:any(fun(C) -> lists:member(C, " \t\r\n") end, Uri) of
+        true -> throw({refused, {invalid_namespace_uri, Uri}});
+        false -> add_names([Uri, qualified_name("xmlns", Prefix)], NewNames)
+    end;
+new_names_event({startElement, Uri, Local, {Prefix, _}, Attributes}, _Location, NewNames) ->
+    AttributeNames = lists:append([[AttrUri, AttrLocal, qualified_name(AttrPrefix, AttrLocal)]
+                                   || {AttrUri, AttrPrefix, AttrLocal, _Value} <- Attributes]),
+    add_names([Uri, Local, qualified_name(Prefix, Local) | AttributeNames], NewNames);
+new_names_event({processingInstruction, Target, _Data}, _Location, NewNames) ->
+    add_names([Target], NewNames);
+new_names_event(_Event, _Location, NewNames) ->
+    NewNames.
+
+add_names(Names, NewNames) ->
+    lists:foldl(fun add_name/2, NewNames, Names).
+
+add_name(Name, NewNames) ->
+    case is_map_key(Name, NewNames) orelse is_existing_atom(Name) of
+        true -> NewNames;
+        false when map_size(NewNames) >= ?MAX_NEW_ATOMS_PER_DOCUMENT ->
+            throw({refused, too_many_new_atoms});
+        false -> NewNames#{Name => true}
+    end.
 
 qualified_name([], Local) -> Local;
 qualified_name(Prefix, []) -> Prefix;
@@ -482,7 +508,7 @@ bad_cert_load_test() ->
     ?assertEqual([{CertPath, []}], ets:lookup(esaml_certbin_cache, CertPath)).
 
 parse_xml_entity_test() ->
-    ?assertExit({fatal, {{error, entities_not_allowed}, _, _, _}},
+    ?assertExit({fatal, dtd_not_allowed},
                 parse_xml("<!DOCTYPE x [<!ENTITY e \"a\">]><x>&e;</x>")).
 
 %% xmerl in OTP 29 refuses an entity by default, and xmerl in OTP 25 permits it. So on OTP 29
@@ -493,12 +519,12 @@ scan_options_refuse_entities_test() ->
 load_metadata_external_dtd_test() ->
     start_ets(),
     Url = serve_once(?EXTERNAL_DTD_XML),
-    ?assertExit({fatal, {{error_fetching_DTD, _}, _, _, _}}, load_metadata(Url)).
+    ?assertExit({fatal, dtd_not_allowed}, load_metadata(Url)).
 
 load_metadata_fingerprints_external_dtd_test() ->
     start_ets(),
     Url = serve_once(?EXTERNAL_DTD_XML),
-    ?assertExit({fatal, {{error_fetching_DTD, _}, _, _, _}}, load_metadata(Url, [])).
+    ?assertExit({fatal, dtd_not_allowed}, load_metadata(Url, [])).
 
 %% Answers one HTTP request with Body, and returns the URL. The server waits 5 seconds for
 %% the request, and then closes the listen socket in all cases.
@@ -564,44 +590,66 @@ unique_name(Prefix) ->
 refute_atom(Name) ->
     ?assertError(badarg, list_to_existing_atom(Name)).
 
-%% EEF-CVE-2026-105270
-parse_xml_refuses_too_many_new_names_test() ->
+cve_2026_105270_refuses_too_many_new_names_test() ->
     Names = [unique_name("element") || _ <- lists:seq(1, 1001)],
     Doc = "<root>" ++ lists:append(["<" ++ N ++ "/>" || N <- Names]) ++ "</root>",
-    ?assertExit({fatal, {too_many_new_atoms, _}}, parse_xml(Doc)),
+    ?assertExit({fatal, too_many_new_atoms}, parse_xml(Doc)),
     lists:foreach(fun refute_atom/1, Names).
 
 parse_xml_accepts_a_few_new_names_test() ->
     Name = unique_name("element"),
     ?assertMatch(#xmlElement{}, parse_xml("<" ++ Name ++ "/>")).
 
-atom_budget_test_() ->
-    Limit = 1000000,
-    [?_assertEqual(Expected, atom_budget(NewAtoms, AtomCount, Limit))
-     || {NewAtoms, AtomCount, Expected} <- [
-            {0, 999999, ok},
-            {1000, 10000, ok},
-            {1001, 10000, {error, {too_many_new_atoms, 1001}}},
-            {1, 799999, ok},
-            {2, 799999, {error, atom_table_nearly_full}}
-        ]].
+admit_atoms_test_() ->
+    [?_assertEqual(Expected, admit_atoms(atomics:new(1, [{signed, true}]), NewAtoms, 10))
+     || {NewAtoms, Expected} <- [{0, ok}, {10, ok}, {11, {error, atom_budget_exhausted}}]].
 
-%% The budget is only sound if it counts at least every atom the scan creates.
-interned_names_cover_scan_atoms_test_() ->
-    [fun() ->
-         Doc = adversarial_document(),
-         Counted = count_new_atoms(interned_names(Doc)),
+admit_atoms_refused_reservation_is_released_test() ->
+    Counter = atomics:new(1, [{signed, true}]),
+    ok = admit_atoms(Counter, 8, 10),
+    ?assertEqual({error, atom_budget_exhausted}, admit_atoms(Counter, 5, 10)),
+    ?assertEqual(ok, admit_atoms(Counter, 2, 10)).
+
+release_absent_atoms_keeps_only_created_atoms_test() ->
+    Counter = atomics:new(1, [{signed, true}]),
+    ok = admit_atoms(Counter, 2, 10),
+    release_absent_atoms(Counter, ["ok", unique_name("absent")]),
+    ?assertEqual(1, atomics:get(Counter, 1)).
+
+new_names_cover_scan_atoms_test_() ->
+    [{Label, fun() ->
+         Doc = Shape(),
+         NewNames = new_names(Doc),
          Before = erlang:system_info(atom_count),
-         catch xmerl_scan:string(Doc, scan_options()),
-         ?assert(erlang:system_info(atom_count) - Before =< Counted)
-     end || _ <- lists:seq(1, 20)].
+         {_, _} = xmerl_scan:string(Doc, scan_options()),
+         ?assert(erlang:system_info(atom_count) - Before =< length(NewNames))
+     end} || {Label, Shape} <- [
+        {"prefixed element", fun() -> P = unique_name("p"), L = unique_name("l"),
+            "<" ++ P ++ ":" ++ L ++ " xmlns:" ++ P ++ "=\"" ++ unique_name("urn:u") ++ "\"/>" end},
+        {"default namespace", fun() ->
+            "<" ++ unique_name("l") ++ " xmlns=\"" ++ unique_name("urn:d") ++ "\"/>" end},
+        {"prefixed attribute", fun() -> P = unique_name("ap"),
+            "<r xmlns:" ++ P ++ "=\"" ++ unique_name("urn:a") ++ "\" " ++ P ++ ":" ++ unique_name("a") ++ "=\"v\"/>" end},
+        {"attribute", fun() -> "<r " ++ unique_name("a") ++ "=\"v\"/>" end},
+        {"processing instruction", fun() -> "<r><?" ++ unique_name("pi") ++ " data?></r>" end},
+        {"UTF-8 declaration", fun() ->
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><" ++ unique_name("l") ++ [16#c3, 16#a9] ++ "/>" end}
+     ]].
 
-adversarial_document() ->
-    [P, L, A, AP, Pi, D, U] = [unique_name(K) || K <- ["p", "l", "a", "ap", "pi", "d", "urn:u"]],
-    "<!DOCTYPE " ++ D ++ " [<!ELEMENT " ++ unique_name("e") ++ " ANY>]>"
-    "<" ++ P ++ ":" ++ L ++ " xmlns:" ++ P ++ "=\"" ++ U ++ "\" xmlns=\"" ++ unique_name("urn:d") ++ "\""
-    " xmlns:" ++ AP ++ "=\"" ++ unique_name("urn:a") ++ "\" " ++ A ++ "=\"v\" " ++ AP ++ ":" ++ A ++ "=\"w\">"
-    "<?" ++ Pi ++ " data?><" ++ unique_name("child") ++ "/></" ++ P ++ ":" ++ L ++ ">".
-
+parse_xml_refuses_names_counting_misses_test_() ->
+    [{Label, fun() ->
+         Name = unique_name("urn:n") ++ [16#c3, 16#a9],
+         ?assertExit({fatal, _}, parse_xml(Shape(Name))),
+         refute_atom(Name)
+     end} || {Label, Shape} <- [
+        {"content model", fun(N) -> "<!DOCTYPE r [<!ELEMENT r (" ++ N ++ ")*>]><r/>" end},
+        {"attribute enumeration", fun(N) -> "<!DOCTYPE r [<!ATTLIST r a (" ++ N ++ ") #IMPLIED>]><r/>" end},
+        {"notation", fun(N) -> "<!DOCTYPE r [<!NOTATION " ++ N ++ " SYSTEM \"x\">]><r/>" end},
+        {"parameter entity", fun(N) -> "<!DOCTYPE r [%" ++ N ++ ";]><r/>" end},
+        {"undeclared entity", fun(N) -> "<r>&" ++ N ++ ";</r>" end},
+        {"line break in namespace", fun(N) -> "<r xmlns:a=\"urn:" ++ N ++ "\r\nx\"/>" end},
+        {"us-ascii declaration", fun(N) ->
+            "<?xml version=\"1.0\" encoding=\"us-ascii\"?><r xmlns:a=\"" ++ N ++ "\"/>" end}
+     ]].
 
 -endif.
