@@ -394,7 +394,7 @@ decrypt_assertion_external_dtd_test() ->
         "</xenc:CipherValue></xenc:CipherData>",
         "</xenc:EncryptedData></saml:EncryptedAssertion>"]),
     {EncryptedAssertion, _} = xmerl_scan:string(Xml, [{namespace_conformant, true}]),
-    ?assertExit({fatal, {{error_fetching_DTD, _}, _, _, _}},
+    ?assertExit({fatal, dtd_not_allowed},
                 decrypt_assertion(EncryptedAssertion, #esaml_sp{key = Key})).
 
 -endif.

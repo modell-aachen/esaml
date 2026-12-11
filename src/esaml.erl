@@ -100,8 +100,10 @@ nameid_format_map(S) when is_list(S) -> S.
 subject_method_map("urn:oasis:names:tc:SAML:2.0:cm:bearer") -> bearer;
 subject_method_map(_) -> unknown.
 
--spec status_code_map(string()) -> status_code() | atom().
+-spec status_code_map(string()) -> status_code().
 status_code_map("urn:oasis:names:tc:SAML:2.0:status:Success") -> success;
+status_code_map("urn:oasis:names:tc:SAML:2.0:status:Requester") -> request_error;
+status_code_map("urn:oasis:names:tc:SAML:2.0:status:Responder") -> response_error;
 status_code_map("urn:oasis:names:tc:SAML:2.0:status:VersionMismatch") -> bad_version;
 status_code_map("urn:oasis:names:tc:SAML:2.0:status:AuthnFailed") -> authn_failed;
 status_code_map("urn:oasis:names:tc:SAML:2.0:status:InvalidAttrNameOrValue") -> bad_attr;
@@ -111,6 +113,8 @@ status_code_map(S) when is_list(S) -> unknown.
 
 -spec rev_status_code_map(status_code()) -> string().
 rev_status_code_map(success) -> "urn:oasis:names:tc:SAML:2.0:status:Success";
+rev_status_code_map(request_error) -> "urn:oasis:names:tc:SAML:2.0:status:Requester";
+rev_status_code_map(response_error) -> "urn:oasis:names:tc:SAML:2.0:status:Responder";
 rev_status_code_map(bad_version) -> "urn:oasis:names:tc:SAML:2.0:status:VersionMismatch";
 rev_status_code_map(authn_failed) -> "urn:oasis:names:tc:SAML:2.0:status:AuthnFailed";
 rev_status_code_map(bad_attr) -> "urn:oasis:names:tc:SAML:2.0:status:InvalidAttrNameOrValue";
@@ -720,12 +724,15 @@ validate_stale_assertion_test() ->
     }),
     {error, stale_assertion} = validate_assertion(E1, "foobar", "foo").
 
-%% EEF-CVE-2026-86696
-decode_logout_response_unknown_status_test() ->
+cve_2026_86696_logout_response_unknown_status_creates_no_atom_test() ->
     Status = "status" ++ integer_to_list(erlang:unique_integer([positive])),
     {Doc, _} = xmerl_scan:string("<samlp:LogoutResponse xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" Version=\"2.0\" IssueInstant=\"2013-01-01T01:01:01Z\"><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:" ++ Status ++ "\" /></samlp:Status></samlp:LogoutResponse>", [{namespace_conformant, true}]),
     ?assertMatch({ok, #esaml_logoutresp{status = unknown}}, decode_logout_response(Doc)),
     ?assertError(badarg, list_to_existing_atom(Status)).
+
+status_code_map_round_trip_test_() ->
+    [?_assertEqual(Code, status_code_map(rev_status_code_map(Code)))
+     || Code <- [success, request_error, response_error, bad_version, authn_failed, bad_attr, denied, bad_binding]].
 
 
 -endif.
