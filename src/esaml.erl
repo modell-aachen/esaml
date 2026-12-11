@@ -107,7 +107,6 @@ status_code_map("urn:oasis:names:tc:SAML:2.0:status:AuthnFailed") -> authn_faile
 status_code_map("urn:oasis:names:tc:SAML:2.0:status:InvalidAttrNameOrValue") -> bad_attr;
 status_code_map("urn:oasis:names:tc:SAML:2.0:status:RequestDenied") -> denied;
 status_code_map("urn:oasis:names:tc:SAML:2.0:status:UnsupportedBinding") -> bad_binding;
-status_code_map(Urn = "urn:" ++ _) -> list_to_atom(lists:last(string:tokens(Urn, ":")));
 status_code_map(S) when is_list(S) -> unknown.
 
 -spec rev_status_code_map(status_code()) -> string().
@@ -720,5 +719,13 @@ validate_stale_assertion_test() ->
                     } ]} ]} ]
     }),
     {error, stale_assertion} = validate_assertion(E1, "foobar", "foo").
+
+%% EEF-CVE-2026-86696
+decode_logout_response_unknown_status_test() ->
+    Status = "status" ++ integer_to_list(erlang:unique_integer([positive])),
+    {Doc, _} = xmerl_scan:string("<samlp:LogoutResponse xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" Version=\"2.0\" IssueInstant=\"2013-01-01T01:01:01Z\"><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:" ++ Status ++ "\" /></samlp:Status></samlp:LogoutResponse>", [{namespace_conformant, true}]),
+    ?assertMatch({ok, #esaml_logoutresp{status = unknown}}, decode_logout_response(Doc)),
+    ?assertError(badarg, list_to_existing_atom(Status)).
+
 
 -endif.

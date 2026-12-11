@@ -164,4 +164,12 @@ decode_response_too_large_test() ->
     ?assertError({inflated_response_too_large, _}, decode_response(?deflate, Response)),
     ?assertError({inflated_response_too_large, _}, decode_response(<<>>, Response)).
 
+%% EEF-CVE-2026-105270, through the consume and single-logout entry point.
+decode_response_too_many_new_names_test() ->
+    Names = ["element" ++ integer_to_list(erlang:unique_integer([positive])) || _ <- lists:seq(1, 1001)],
+    Xml = iolist_to_binary(["<root>", [["<", N, "/>"] || N <- Names], "</root>"]),
+    ?assertExit({fatal, {too_many_new_atoms, _}}, decode_response(?deflate, base64:encode(zlib:zip(Xml)))),
+    ?assertError(badarg, list_to_existing_atom(hd(Names))).
+
+
 -endif.
