@@ -289,10 +289,25 @@ new_names(Str) ->
                {event_state, #{}},
                skip_external_dtd,
                {fail_undeclared_ref, true}],
-    case xmerl_sax_parser:stream(to_binary(Str), Options) of
+    Bin = to_binary(Str),
+    refuse_declared_encoding(Bin),
+    case xmerl_sax_parser:stream(Bin, Options) of
         {ok, NewNames, _Rest} -> maps:keys(NewNames);
         {refused, _Location, Reason, _EndTags, _State} -> exit({fatal, Reason});
         {_ErrorTag, _Location, Reason, _EndTags, _State} -> exit({fatal, {unparsable, Reason}})
+    end.
+
+%% For a declared encoding other than UTF-8, xmerl_scan and SAX can decode the same bytes into
+%% different names, and the names SAX counts are then not the atoms xmerl_scan creates.
+refuse_declared_encoding(Bin) ->
+    Declaration = "^\\s*<\\?xml[^>]*?encoding\\s*=\\s*[\"']([^\"']*)",
+    case re:run(Bin, Declaration, [{capture, all_but_first, list}]) of
+        nomatch -> ok;
+        {match, [Encoding]} ->
+            case string:lowercase(Encoding) of
+                "utf-8" -> ok;
+                _ -> exit({fatal, {encoding_not_allowed, Encoding}})
+            end
     end.
 
 new_names_event({startDTD, _Name, _PublicId, _SystemId}, _Location, _NewNames) ->
@@ -616,12 +631,14 @@ new_names_cover_scan_atoms_test_() ->
         {"prefixed attribute", fun() -> P = unique_name("ap"),
             "<r xmlns:" ++ P ++ "=\"" ++ unique_name("urn:a") ++ "\" " ++ P ++ ":" ++ unique_name("a") ++ "=\"v\"/>" end},
         {"attribute", fun() -> "<r " ++ unique_name("a") ++ "=\"v\"/>" end},
-        {"processing instruction", fun() -> "<r><?" ++ unique_name("pi") ++ " data?></r>" end}
+        {"processing instruction", fun() -> "<r><?" ++ unique_name("pi") ++ " data?></r>" end},
+        {"UTF-8 declaration", fun() ->
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><" ++ unique_name("l") ++ [16#c3, 16#a9] ++ "/>" end}
      ]].
 
 parse_xml_refuses_names_counting_misses_test_() ->
     [{Label, fun() ->
-         Name = unique_name("n"),
+         Name = unique_name("urn:n") ++ [16#c3, 16#a9],
          ?assertExit({fatal, _}, parse_xml(Shape(Name))),
          refute_atom(Name)
      end} || {Label, Shape} <- [
@@ -630,7 +647,9 @@ parse_xml_refuses_names_counting_misses_test_() ->
         {"notation", fun(N) -> "<!DOCTYPE r [<!NOTATION " ++ N ++ " SYSTEM \"x\">]><r/>" end},
         {"parameter entity", fun(N) -> "<!DOCTYPE r [%" ++ N ++ ";]><r/>" end},
         {"undeclared entity", fun(N) -> "<r>&" ++ N ++ ";</r>" end},
-        {"line break in namespace", fun(N) -> "<r xmlns:a=\"urn:" ++ N ++ "\r\nx\"/>" end}
+        {"line break in namespace", fun(N) -> "<r xmlns:a=\"urn:" ++ N ++ "\r\nx\"/>" end},
+        {"us-ascii declaration", fun(N) ->
+            "<?xml version=\"1.0\" encoding=\"us-ascii\"?><r xmlns:a=\"" ++ N ++ "\"/>" end}
      ]].
 
 -endif.
